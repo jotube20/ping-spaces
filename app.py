@@ -14,6 +14,11 @@ try:
 except ImportError:
     MongoClient = None
 
+try:
+    import certifi
+except ImportError:
+    certifi = None
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -45,14 +50,22 @@ _scheduler_started = False
 _targets = {}
 _last_cycle_at = None
 _mongo_col = None
+_mongo_error = ""
 
 
 def init_storage():
-    global _mongo_col
+    global _mongo_col, _mongo_error
     if MONGO_URI and MongoClient is not None:
         try:
-            client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-            db = client.get_default_database()
+            kwargs = {"serverSelectionTimeoutMS": 8000}
+            if certifi is not None and ("mongodb+srv://" in MONGO_URI or "tls=true" in MONGO_URI.lower() or "ssl=true" in MONGO_URI.lower()):
+                kwargs["tlsCAFile"] = certifi.where()
+            client = MongoClient(MONGO_URI, **kwargs)
+            client.admin.command("ping")
+            try:
+                db = client.get_default_database()
+            except Exception:
+                db = client["hosty_pinger"]
             if db is None:
                 db = client["hosty_pinger"]
             _mongo_col = db["pinger_targets"]
@@ -61,8 +74,10 @@ def init_storage():
                 if tid:
                     doc.pop("_id", None)
                     _targets[tid] = doc
-            logger.info("Loaded %d target(s) from MongoDB.", len(_targets))
+            _mongo_error = ""
+            logger.info("Loaded %d target(s) from MongoDB (db=%s).", len(_targets), db.name)
         except Exception as exc:
+            _mongo_error = str(exc)[:120]
             logger.warning("MongoDB unavailable, falling back to local JSON: %s", exc)
             _mongo_col = None
 
@@ -517,7 +532,7 @@ def index():
         return redirect(url_for("login"))
     with _lock:
         targets = list(_targets.values())
-    storage_mode = "MongoDB (دائم)" if _mongo_col is not None else "ملف محلي + ENV"
+    storage_mode = "MongoDB (دائم)" if _mongo_col is not None else (f"ملف محلي (خطأ Mongo: {_mongo_error})" if _mongo_error else "ملف محلي + ENV")
     return render_template_string(
         HTML_TEMPLATE,
         targets=targets,
